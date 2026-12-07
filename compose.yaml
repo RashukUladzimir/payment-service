@@ -1,0 +1,97 @@
+x-app: &app
+  build: .
+  image: ${APP_IMAGE:?Set APP_IMAGE in .env}
+
+x-settings: &settings
+  API_HOST: ${API_HOST:?}
+  API_PORT: ${API_PORT:?}
+  API_KEY: ${API_KEY:?}
+  POSTGRES_HOST: ${POSTGRES_HOST:?}
+  POSTGRES_PORT: ${POSTGRES_PORT:?}
+  POSTGRES_DB: ${POSTGRES_DB:?}
+  POSTGRES_USER: ${POSTGRES_USER:?}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+  RABBITMQ_HOST: ${RABBITMQ_HOST:?}
+  RABBITMQ_PORT: ${RABBITMQ_PORT:?}
+  RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:?}
+  RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:?}
+  DATABASE_URL: ${DATABASE_URL:-}
+  RABBITMQ_URL: ${RABBITMQ_URL:-}
+  GATEWAY_DELAY_MIN: ${GATEWAY_DELAY_MIN:?}
+  GATEWAY_DELAY_MAX: ${GATEWAY_DELAY_MAX:?}
+  GATEWAY_SUCCESS_RATE: ${GATEWAY_SUCCESS_RATE:?}
+  WEBHOOK_TIMEOUT: ${WEBHOOK_TIMEOUT:?}
+  OUTBOX_POLL_INTERVAL: ${OUTBOX_POLL_INTERVAL:?}
+  OUTBOX_RETRY_INTERVAL: ${OUTBOX_RETRY_INTERVAL:?}
+  BROKER_PUBLISH_TIMEOUT: ${BROKER_PUBLISH_TIMEOUT:?}
+
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:?}
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?}
+      POSTGRES_USER: ${POSTGRES_USER:?}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      PGPORT: ${POSTGRES_PORT:?}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  rabbitmq:
+    image: ${RABBITMQ_IMAGE:?}
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:?}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:?}
+      RABBITMQ_NODE_PORT: ${RABBITMQ_PORT:?}
+    ports:
+      - "${PUBLISH_HOST:?}:${RABBITMQ_MANAGEMENT_PORT:?}:15672"
+    volumes:
+      - rabbitdata:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  api:
+    <<: *app
+    environment: *settings
+    command: ["sh", "-ec", "alembic upgrade head && exec python -m app.main"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${PUBLISH_HOST:?}:${API_PUBLIC_PORT:?}:${API_PORT:?}"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, socket; socket.create_connection(('127.0.0.1', int(os.environ['API_PORT'])), 2).close()"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  consumer:
+    <<: *app
+    environment: *settings
+    command: ["python", "-m", "app.worker"]
+    restart: on-failure
+    depends_on:
+      api:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  receiver:
+    <<: *app
+    profiles: ["demo"]
+    environment:
+      UVICORN_HOST: ${RECEIVER_HOST:?}
+      UVICORN_PORT: ${RECEIVER_PORT:?}
+    command: ["uvicorn", "demo.receiver:app"]
+
+volumes:
+  pgdata:
+  rabbitdata:
