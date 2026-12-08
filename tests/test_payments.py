@@ -1,8 +1,9 @@
 import asyncio
 import os
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -202,12 +203,37 @@ async def test_webhook_retries(api, sessions, final_status, codes):
     assert replay.json() == accepted.json()
 
 
-async def test_publish_failure_leaves_event_pending(api, sessions):
-    await api.post("/api/v1/payments", headers=headers, json=body)
+@pytest.mark.parametrize("failure", [TimeoutError(), None], ids=["timeout", "no-confirm"])
+async def test_publish_failure_does_not_block_next_event(api, sessions, monkeypatch, failure):
+    first = await api.post("/api/v1/payments", headers=headers, json=body)
+    second = await api.post(
+        "/api/v1/payments", headers={**headers, "Idempotency-Key": "order-43"}, json=body
+    )
+    assert first.status_code == second.status_code == 202
+    first_id = UUID(first.json()["data"]["payment_id"])
+    second_id = UUID(second.json()["data"]["payment_id"])
+    now = datetime.now(UTC)
+    async with sessions.begin() as db:
+        rows = await db.scalars(select(Outbox))
+        events = {event.payment_id: event for event in rows}
+        events[first_id].available_at = now - timedelta(seconds=2)
+        events[second_id].available_at = now - timedelta(seconds=1)
+
+    monkeypatch.setattr(settings, "outbox_retry_interval", 60)
     broker = AsyncMock()
-    broker.publish.side_effect = TimeoutError
-    with pytest.raises(TimeoutError):
-        await OutboxPublisher(sessions, broker).publish_next()
+    broker.publish.side_effect = [failure, object()]
+    publisher = OutboxPublisher(sessions, broker)
+    assert await publisher.publish_next()
+    assert await publisher.publish_next()
+    assert not await publisher.publish_next()
+
+    assert [call.args[0]["payment_id"] for call in broker.publish.await_args_list] == [
+        str(first_id),
+        str(second_id),
+    ]
     async with sessions() as db:
-        event = (await db.scalars(select(Outbox))).one()
-        assert event.published_at is None
+        rows = await db.scalars(select(Outbox))
+        events = {event.payment_id: event for event in rows}
+        assert events[first_id].published_at is None
+        assert events[first_id].available_at >= now + timedelta(seconds=60)
+        assert events[second_id].published_at is not None

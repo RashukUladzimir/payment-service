@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from faststream.rabbit import RabbitBroker, RabbitExchange, RabbitQueue
 from sqlalchemy import func, select
@@ -46,18 +46,30 @@ class OutboxPublisher:
             }
             if event.dead_letter:
                 body["error"] = event.last_error
-            confirmed = await self.broker.publish(
-                body,
-                exchange=exchange,
-                routing_key=dead_queue.name if event.dead_letter else work_queue.name,
-                persist=True,
-                mandatory=True,
-                timeout=settings.broker_publish_timeout,
-                message_id=str(event.event_id),
-            )
-            if confirmed is None:
-                raise RuntimeError("RabbitMQ did not confirm the event")
-            event.published_at = datetime.now(UTC)
+            try:
+                confirmed = await self.broker.publish(
+                    body,
+                    exchange=exchange,
+                    routing_key=dead_queue.name if event.dead_letter else work_queue.name,
+                    persist=True,
+                    mandatory=True,
+                    timeout=settings.broker_publish_timeout,
+                    message_id=str(event.event_id),
+                )
+                if confirmed is None:
+                    raise RuntimeError("RabbitMQ did not confirm the event")
+            except Exception:
+                event.available_at = datetime.now(UTC) + timedelta(
+                    seconds=settings.outbox_retry_interval
+                )
+                log.exception(
+                    "Could not publish outbox event %s, retry scheduled for %s",
+                    event.event_id,
+                    event.available_at,
+                )
+            else:
+                event.published_at = datetime.now(UTC)
+
             return True
 
     async def run(self) -> None:
